@@ -14,7 +14,7 @@ from typing import Literal, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import (Date, DateTime, ForeignKey, Integer, Numeric, String,
-                        UniqueConstraint, create_engine, extract, select, text)
+                        UniqueConstraint, create_engine, extract, func, select, text)
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import (DeclarativeBase, Mapped, Session, mapped_column,
                             relationship, sessionmaker)
@@ -53,13 +53,14 @@ class Movimiento(Base):
 
 
 class Presupuesto(Base):
-    """Tabla para CU-05 (próxima entrega)."""
+    """Límite mensual de gasto por categoría (CU-05)."""
     __tablename__ = "presupuestos"
     id: Mapped[int] = mapped_column(primary_key=True)
     usuario_id: Mapped[int] = mapped_column(Integer, index=True)
     categoria_id: Mapped[int] = mapped_column(ForeignKey("categorias.id"))
     mes: Mapped[str] = mapped_column(String(7))  # 'AAAA-MM'
     limite: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    categoria: Mapped[Categoria] = relationship()
     __table_args__ = (UniqueConstraint("usuario_id", "categoria_id", "mes"),)
 
 
@@ -113,6 +114,26 @@ class MovimientoOut(BaseModel):
     categoria: str
     fecha: date
     descripcion: Optional[str]
+
+
+class PresupuestoIn(BaseModel):
+    categoria_id: int
+    mes: str = Field(pattern=r"^\d{4}-\d{2}$")
+    limite: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+
+
+class PresupuestoUpdate(BaseModel):
+    limite: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+
+
+class PresupuestoOut(BaseModel):
+    id: int
+    categoria_id: int
+    categoria: str
+    mes: str
+    limite: Decimal
+    gastado: Decimal
+    porcentaje: float
 
 
 def a_salida(m: Movimiento) -> MovimientoOut:
@@ -230,3 +251,89 @@ def eliminar_movimiento(mov_id: int, usuario_id: int = Depends(usuario_actual),
     m = movimiento_del_usuario(db, mov_id, usuario_id)
     db.delete(m)
     db.commit()
+
+
+# ----------------------------- Presupuestos (CU-05) -----------------------------
+def filtro_mes(q, mes: str):
+    anio, m = map(int, mes.split("-"))
+    return q.where(extract("year", Movimiento.fecha) == anio, extract("month", Movimiento.fecha) == m)
+
+
+def gastos_por_categoria(db: Session, usuario_id: int, mes: str) -> dict[int, Decimal]:
+    """Suma de gastos del mes agrupada por categoría."""
+    q = select(Movimiento.categoria_id, func.sum(Movimiento.monto)).where(
+        Movimiento.usuario_id == usuario_id, Movimiento.tipo == "gasto").group_by(Movimiento.categoria_id)
+    return {cid: total for cid, total in db.execute(filtro_mes(q, mes)).all()}
+
+
+def presupuesto_salida(p: Presupuesto, gastado: Decimal) -> PresupuestoOut:
+    gastado = gastado or Decimal("0")
+    return PresupuestoOut(id=p.id, categoria_id=p.categoria_id, categoria=p.categoria.nombre, mes=p.mes,
+                          limite=p.limite, gastado=gastado,
+                          porcentaje=round(float(gastado / p.limite * 100), 1))
+
+
+@app.get("/presupuestos", response_model=list[PresupuestoOut], tags=["presupuestos"],
+         dependencies=[Depends(verificar_servicio)])
+def listar_presupuestos(mes: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+                        usuario_id: int = Depends(usuario_actual), db: Session = Depends(get_db)):
+    gastos = gastos_por_categoria(db, usuario_id, mes)
+    lista = db.scalars(select(Presupuesto).where(Presupuesto.usuario_id == usuario_id,
+                                                 Presupuesto.mes == mes)).all()
+    return [presupuesto_salida(p, gastos.get(p.categoria_id)) for p in lista]
+
+
+@app.post("/presupuestos", response_model=PresupuestoOut, status_code=201, tags=["presupuestos"],
+          dependencies=[Depends(verificar_servicio)])
+def crear_presupuesto(datos: PresupuestoIn, usuario_id: int = Depends(usuario_actual),
+                      db: Session = Depends(get_db)):
+    """Solo CREA. Si ya existe un presupuesto para esa categoría y mes, responde 409."""
+    cat = db.get(Categoria, datos.categoria_id)
+    if cat is None or cat.tipo != "gasto":
+        raise HTTPException(status_code=422, detail="El presupuesto debe ser de una categoría de gasto")
+    existe = db.scalar(select(Presupuesto).where(Presupuesto.usuario_id == usuario_id,
+                                                 Presupuesto.categoria_id == datos.categoria_id,
+                                                 Presupuesto.mes == datos.mes))
+    if existe:
+        raise HTTPException(status_code=409, detail="Ya existe un presupuesto para esa categoría y mes; use PUT")
+    p = Presupuesto(usuario_id=usuario_id, **datos.model_dump())
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return presupuesto_salida(p, gastos_por_categoria(db, usuario_id, p.mes).get(p.categoria_id))
+
+
+@app.put("/presupuestos/{pres_id}", response_model=PresupuestoOut, tags=["presupuestos"],
+         dependencies=[Depends(verificar_servicio)])
+def actualizar_presupuesto(pres_id: int, datos: PresupuestoUpdate, usuario_id: int = Depends(usuario_actual),
+                           db: Session = Depends(get_db)):
+    """Solo ACTUALIZA el límite de un presupuesto existente del usuario."""
+    p = db.get(Presupuesto, pres_id)
+    if p is None or p.usuario_id != usuario_id:
+        raise HTTPException(status_code=404, detail="Presupuesto no encontrado")
+    p.limite = datos.limite
+    db.commit()
+    db.refresh(p)
+    return presupuesto_salida(p, gastos_por_categoria(db, usuario_id, p.mes).get(p.categoria_id))
+
+
+# ----------------------------- Resumen para el panel (CU-06) -----------------------------
+@app.get("/resumen", tags=["panel"], dependencies=[Depends(verificar_servicio)])
+def resumen(mes: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+            usuario_id: int = Depends(usuario_actual), db: Session = Depends(get_db)):
+    q = select(Movimiento.tipo, func.sum(Movimiento.monto)).where(
+        Movimiento.usuario_id == usuario_id).group_by(Movimiento.tipo)
+    totales = {tipo: total for tipo, total in db.execute(filtro_mes(q, mes)).all()}
+    ingresos = totales.get("ingreso", Decimal("0"))
+    gastos = totales.get("gasto", Decimal("0"))
+    por_cat = gastos_por_categoria(db, usuario_id, mes)
+    nombres = {c.id: c.nombre for c in db.scalars(select(Categoria)).all()}
+    return {
+        "mes": mes,
+        "ingresos": ingresos,
+        "gastos": gastos,
+        "balance": ingresos - gastos,
+        "gastos_por_categoria": [{"categoria": nombres[cid], "total": total}
+                                 for cid, total in sorted(por_cat.items(), key=lambda x: -x[1])],
+        "presupuestos": listar_presupuestos(mes, usuario_id, db),
+    }
